@@ -1,0 +1,169 @@
+---
+- name: Change the TACACS key on Cisco Nexus
+  hosts: nxos
+  gather_facts: false
+  vars:
+    ansible_connection: ansible.netcommon.network_cli
+    ansible_network_os: cisco.nxos.nxos
+    nxos_reboot_on_failure: true
+    nxos_log_dir: "{{ playbook_dir }}/logs"
+    nxos_log_file: "{{ nxos_log_dir }}/{{ inventory_hostname }}-change-tacacs-key.log"
+  vars_prompt:
+    - name: tacacs_key
+      prompt: "New TACACS key"
+      private: true
+      confirm: true
+
+  tasks:
+    - name: Validate the new TACACS key
+      ansible.builtin.assert:
+        that:
+          - tacacs_key is string
+          - tacacs_key | length >= 8
+        fail_msg: "The new TACACS key must contain at least 8 characters."
+      no_log: true
+
+    - name: Create the local log directory
+      ansible.builtin.file:
+        path: "{{ nxos_log_dir }}"
+        state: directory
+        mode: "0700"
+      delegate_to: localhost
+      become: false
+
+    - name: Log the change start
+      ansible.builtin.lineinfile:
+        path: "{{ nxos_log_file }}"
+        line: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }} host={{ inventory_hostname }} action=change-tacacs-key state=START"
+        create: true
+        mode: "0600"
+        insertafter: EOF
+      delegate_to: localhost
+      become: false
+
+    - name: Change the TACACS key and save the configuration
+      block:
+        - name: Schedule a safety reload in 10 minutes
+          cisco.nxos.nxos_command:
+            commands:
+              - reload in 10
+          register: nxos_reload_timer
+          changed_when: true
+
+        - name: Log safety reload scheduling
+          ansible.builtin.lineinfile:
+            path: "{{ nxos_log_file }}"
+            line: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }} host={{ inventory_hostname }} task=schedule-reload state=SUCCESS minutes=10"
+            create: true
+            mode: "0600"
+            insertafter: EOF
+          delegate_to: localhost
+          become: false
+
+        - name: Configure the TACACS key
+          cisco.nxos.nxos_config:
+            lines:
+              - "tacacs-server key 0 {{ tacacs_key }}"
+            save_when: modified
+          register: nxos_tacacs_change
+          no_log: true
+
+        - name: Log TACACS key change status
+          ansible.builtin.lineinfile:
+            path: "{{ nxos_log_file }}"
+            line: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }} host={{ inventory_hostname }} task=set-tacacs-key state=SUCCESS changed={{ nxos_tacacs_change.changed | bool }}"
+            create: true
+            mode: "0600"
+            insertafter: EOF
+          delegate_to: localhost
+          become: false
+
+        - name: Write running configuration to startup configuration
+          cisco.nxos.nxos_command:
+            commands:
+              - copy running-config startup-config
+          register: nxos_startup_save
+          changed_when: true
+
+        - name: Log startup configuration save status
+          ansible.builtin.lineinfile:
+            path: "{{ nxos_log_file }}"
+            line: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }} host={{ inventory_hostname }} task=write-memory state=SUCCESS changed={{ nxos_startup_save.changed | bool }}"
+            create: true
+            mode: "0600"
+            insertafter: EOF
+          delegate_to: localhost
+          become: false
+
+        - name: Cancel the safety reload
+          cisco.nxos.nxos_command:
+            commands:
+              - reload cancel
+          register: nxos_reload_cancel
+          changed_when: true
+
+        - name: Log safety reload cancellation
+          ansible.builtin.lineinfile:
+            path: "{{ nxos_log_file }}"
+            line: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }} host={{ inventory_hostname }} task=cancel-reload state=SUCCESS changed={{ nxos_reload_cancel.changed | bool }}"
+            create: true
+            mode: "0600"
+            insertafter: EOF
+          delegate_to: localhost
+          become: false
+
+        - name: Mark the change as successful
+          ansible.builtin.set_fact:
+            nxos_change_status: SUCCESS
+
+      rescue:
+        - name: Mark the change as failed
+          ansible.builtin.set_fact:
+            nxos_change_status: FAILED
+
+        - name: Log the failed task
+          ansible.builtin.lineinfile:
+            path: "{{ nxos_log_file }}"
+            line: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }} host={{ inventory_hostname }} state=FAILED task={{ ansible_failed_task.name }} error={{ ansible_failed_result.msg | default('Unknown error') | regex_replace('[\\r\\n]+', ' ') }}"
+            create: true
+            mode: "0600"
+            insertafter: EOF
+          delegate_to: localhost
+          become: false
+
+        - name: Reboot NXOS after a failed change
+          when: nxos_reboot_on_failure | bool
+          block:
+            - name: Reboot the Nexus device
+              cisco.nxos.nxos_reboot:
+                confirm: true
+              register: nxos_reboot_result
+          rescue:
+            - name: Record the reboot failure
+              ansible.builtin.set_fact:
+                nxos_reboot_error: "{{ ansible_failed_result.msg | default('Unknown reboot error') }}"
+
+        - name: Log reboot status
+          ansible.builtin.lineinfile:
+            path: "{{ nxos_log_file }}"
+            line: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }} host={{ inventory_hostname }} task=reboot state={{ 'SUCCESS' if nxos_reboot_result is defined and (nxos_reboot_result.rebooted | default(false)) else 'FAILED' }} error={{ nxos_reboot_error | default('Reboot was disabled') }}"
+            create: true
+            mode: "0600"
+            insertafter: EOF
+          delegate_to: localhost
+          become: false
+
+        - name: Stop after the failed change
+          ansible.builtin.fail:
+            msg: "TACACS key change failed on {{ inventory_hostname }}. See {{ nxos_log_file }}."
+
+      always:
+        - name: Log the change end
+          ansible.builtin.lineinfile:
+            path: "{{ nxos_log_file }}"
+            line: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }} host={{ inventory_hostname }} action=change-tacacs-key state=END status={{ nxos_change_status | default('UNKNOWN') }}"
+            create: true
+            mode: "0600"
+            insertafter: EOF
+          delegate_to: localhost
+          become: false
